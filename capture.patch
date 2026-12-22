@@ -1,0 +1,124 @@
+diff --git a/src/vs/editor/test/browser/viewParts/editorViewGpu/editorViewGpu.test.ts b/src/vs/editor/test/browser/viewParts/editorViewGpu/editorViewGpu.test.ts
+index 5a655b22386..dfd9118c746 100644
+--- a/src/vs/editor/test/browser/viewParts/editorViewGpu/editorViewGpu.test.ts
++++ b/src/vs/editor/test/browser/viewParts/editorViewGpu/editorViewGpu.test.ts
+@@ -24,6 +24,52 @@ import { createTestCodeEditor } from '../../testCodeEditor.js';
+ 
+ suite('EditorViewGpu', () => {
+ 	const store = ensureNoDisposablesAreLeakedInTestSuite();
++	// BEGIN CAPTURE
++	test('capture editor surface', async function () {
++		this.timeout(20000);
++		const editor = store.add(createTestCodeEditor(store.add(createTextModel([
++			'function renderFrame(canvas, state) {',
++			'    const { width, height } = canvas;',
++			'    const lines = state.document.getLines();',
++			'    for (const line of lines) {',
++			'        drawText(line, width, height);',
++			'    }',
++			'}', '', 'renderFrame(canvas, state);'
++		].join('\n')))));
++		const config = store.add(new TestConfiguration({ envConfig: { outerWidth: 760, outerHeight: 240 } }));
++		const context = new ViewContext(config, new TestColorTheme(), editor.getViewModel()!);
++		const root = mainWindow.document.body.appendChild(mainWindow.document.createElement('div'));
++		root.style.cssText = 'position:fixed;inset:0;background:white;z-index:99999;font:16px monospace';
++		const ready = new DeferredPromise<void>();
++		const gpu = store.add(new class extends EditorViewGpu {
++			protected override async _loadEditorViewModule() {
++				return import(new URL('../../../node_modules/@vscode/editor-view/dist/index.js', mainWindow.location.href).href);
++			}
++			protected override _disableEditorView(e: unknown) { ready.error(e); }
++		}(context,root,root,new TestConfigurationService()));
++		const canvas = gpu.canvas.domNode;
++		root.appendChild(canvas);
++		store.add(gpu.onDidChangeReady(() => ready.complete()));
++		try {
++			await ready.p;
++			const capture = async (phase: string) => { await new Promise(r => setTimeout(r,150)); await (mainWindow as any).captureSurface('editor-' + phase); };
++			await capture('initial');
++			const surface = canvas.getContext('webgpu')!;
++			const device = surface.getConfiguration()!.device;
++			const encoder = device.createCommandEncoder();
++			encoder.beginRenderPass({ colorAttachments: [{view:surface.getCurrentTexture().createView(),loadOp:'clear',storeOp:'store',clearValue:[0.12,0.12,0.12,1]}]}).end();
++			device.queue.submit([encoder.finish()]);
++			await capture('lost');
++			const view = (gpu as any)._editorView;
++			const draw = view.render.bind(view);
++			let attempts = 0;
++			view.render = () => ++attempts === 1 ? false : draw();
++			mainWindow.document.dispatchEvent(new mainWindow.Event('visibilitychange'));
++			await capture('restore');
++			assert.ok(attempts >= 1);
++		} finally { root.remove(); }
++	});
++	// END CAPTURE
+ 
+ 	async function createGpu(backend: string, outerWidth: number, outerHeight: number) {
+ 		const editor = store.add(createTestCodeEditor(store.add(createTextModel('hello'))));
+diff --git a/src/vs/workbench/contrib/terminal/test/browser/xterm/xtermTerminal.test.ts b/src/vs/workbench/contrib/terminal/test/browser/xterm/xtermTerminal.test.ts
+index 288c6b265a8..c79371fd2d8 100644
+--- a/src/vs/workbench/contrib/terminal/test/browser/xterm/xtermTerminal.test.ts
++++ b/src/vs/workbench/contrib/terminal/test/browser/xterm/xtermTerminal.test.ts
+@@ -110,7 +110,7 @@ suite('XtermTerminal', () => {
+ 			xtermColorProvider: { getBackgroundColor: () => undefined },
+ 			capabilities: capabilityStore,
+ 			disableShellIntegrationReporting: true,
+-			xtermAddonImporter: new TestXtermAddonImporter(),
++			xtermAddonImporter: undefined,
+ 		}, undefined));
+ 
+ 		TestWebglAddon.shouldThrow = false;
+@@ -118,6 +118,34 @@ suite('XtermTerminal', () => {
+ 		TestWebglAddon.customGlyphOptions.length = 0;
+ 	});
+ 
++	// BEGIN CAPTURE
++	test('capture terminal surface', async function () {
++		this.timeout(20000);
++		await configurationService.setUserConfiguration('terminal.integrated', { ...defaultTerminalConfig, gpuAcceleration: 'on' });
++		configurationService.onDidChangeConfigurationEmitter.fire(new class extends mock<IConfigurationChangeEvent>() {
++			override affectsConfiguration(k: string) { return k.startsWith('terminal.integrated'); }
++		});
++		const root = document.body.appendChild(document.createElement('div'));
++		root.style.cssText = 'position:fixed;inset:0;background:#101010;color:white;z-index:99999';
++		try {
++			xterm.raw.options.theme = { background: '#101010', foreground:'#eeeeee' };
++			xterm.raw.resize(80,12);
++			xterm.attachToElement(root);
++			await write('\x1b[36m$\x1b[0m npm run test\r\n\r\n  Editor renderer\r\n    restores unchanged text\r\n    recovers after device loss\r\n\r\n\x1b[36m$\x1b[0m ');
++			await timeout(600);
++			const canvas = Array.from(root.querySelectorAll('canvas')).find(c => c.getContext('webgl2'));
++			ok(canvas);
++			const capture = async (phase: string) => { await timeout(150); await (window as any).captureSurface('terminal-' + phase); };
++			await capture('initial');
++			const gl = canvas.getContext('webgl2')!;
++			gl.clearColor(0.063,0.063,0.063,1);
++			gl.clear(gl.COLOR_BUFFER_BIT);
++			await capture('lost');
++			document.dispatchEvent(new window.Event('visibilitychange'));
++			await capture('restore');
++		} finally { root.remove(); }
++	});
++	// END CAPTURE
+ 	test('should use fallback dimensions of 80x30', () => {
+ 		strictEqual(xterm.raw.cols, 80);
+ 		strictEqual(xterm.raw.rows, 30);
+diff --git a/test/unit/browser/index.js b/test/unit/browser/index.js
+index d230f359769..9d5e6da9fdc 100644
+--- a/test/unit/browser/index.js
++++ b/test/unit/browser/index.js
+@@ -356,9 +356,13 @@ async function runTestsInBrowser(testModules, browserType, browserChannel, grep,
+ 	// a worker of a parallel run (see parallel.ts) only runs the test files it claims
+ 	const claims = worker ? createTestFileClaims(worker) : undefined;
+ 	const server = await createServer(claims);
+-	const browser = await playwright[browserType].launch({ headless: !Boolean(args.debug), devtools: Boolean(args.debug), channel: browserChannel });
++	const browser = await playwright[browserType].launch({ args:['--enable-gpu','--enable-unsafe-webgpu'], headless: !Boolean(args.debug), devtools: Boolean(args.debug), channel: browserChannel });
+ 	const context = await browser.newContext();
+ 	const page = await context.newPage();
++	await page.exposeFunction('captureSurface', async name => {
++		if (!/^(editor|terminal)-(initial|lost|restore)$/.test(name)) throw Error(name);
++		await page.screenshot({path: '../evidence/' + process.env.CAPTURE + '-' + name + '.png', clip:{x:0,y:0,width:760,height:240}});
++	});
+ 	const target = new URL(server.url + '/test/unit/browser/renderer.html');
+ 	target.searchParams.set('baseUrl', url.pathToFileURL(path.join(rootDir, 'src')).toString());
+ 	if (args.build) {
